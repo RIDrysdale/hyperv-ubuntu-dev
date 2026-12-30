@@ -1,0 +1,65 @@
+#cloud-config
+# First-boot configuration for the dev VM.
+# devvm.ps1 fills in the placeholder values (the words wrapped in double
+# underscores) and writes the result onto a small "CIDATA" disk that
+# cloud-init reads on first boot.
+#
+# Module reference: https://cloudinit.readthedocs.io/en/latest/reference/modules.html
+
+hostname: __HOSTNAME__
+timezone: __TIMEZONE__
+
+users:
+  - name: __USERNAME__
+    gecos: Dev user
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true            # no password login at all; SSH keys only
+    ssh_authorized_keys:
+      - "__SSH_PUBLIC_KEY__"
+
+ssh_pwauth: false
+disable_root: true
+
+# Patch everything on first boot. If a new kernel arrives, reboot once;
+# cloud-init picks up where it left off after the reboot.
+package_update: true
+package_upgrade: true
+package_reboot_if_required: true
+
+packages:
+  - build-essential
+  - git
+  - gh                # GitHub CLI: `gh auth login` is the easy way to get git access
+  - curl
+  - wget
+  - unzip
+  - jq
+  - tree
+  - tmux
+  - htop
+  - python3
+  - python3-venv
+  - python3-pip
+  - python3-dev
+  - bubblewrap        # sandbox that Codex uses to contain the commands it runs
+
+write_files:
+  - path: /opt/devvm/setup.sh
+    owner: root:root
+    permissions: "0755"
+    encoding: b64
+    content: __SETUP_SH_B64__
+
+runcmd:
+  # Hyper-V guest services, so Windows can see the VM's IP address.
+  # Installed separately so a problem here can't block the main package list.
+  - [bash, -c, "DEBIAN_FRONTEND=noninteractive apt-get install -y linux-cloud-tools-virtual || echo 'WARNING: linux-cloud-tools-virtual was not installed'"]
+  # The KVP daemon waits for systemd to see the Hyper-V KVP device, which only happens
+  # at boot unless the device is re-announced. Re-announce it so the IP shows without a reboot.
+  - [bash, -c, "udevadm trigger --action=add --subsystem-match=misc && udevadm settle; systemctl restart hv-kvp-daemon || echo 'WARNING: hv-kvp-daemon did not start; it will start after the next reboot'"]
+  # Per-user dev tooling (uv, ruff, Claude Code, Codex). Re-run any time: bash /opt/devvm/setup.sh
+  - [runuser, -l, __USERNAME__, -c, "bash /opt/devvm/setup.sh"]
+
+final_message: "devvm: cloud-init finished after $UPTIME seconds"
