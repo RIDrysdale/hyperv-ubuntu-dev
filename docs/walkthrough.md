@@ -127,7 +127,7 @@ SSH uses a key pair: the public key is safe to copy to a server and ends in `.pu
 | File | What it is | Share it? |
 | --- | --- | --- |
 | `id_ed25519` | Private key: proves you are you. | **Never.** Don't email it, paste it anywhere or commit it to Git.|
-| `id_ed25519.pb` | Public key: tells a server which private key to trust. | **Never.** Don't email it, paste it anywhere or commit it to Git.|
+| `id_ed25519.pub` | Public key: tells a server which private key to trust. | **Yes, it's safe to share.** Copy it to any server or service you want to log in to, such as your VM or GitHub.|
 
 ### Step 3.1: Check the SSH client
 In ordinary PowerShell:
@@ -213,7 +213,7 @@ Create a local folder such as `C:\dev`, and extract so the script sits at:
 C:\dev\hyperv-ubuntu-dev\
 assets\
 cloud-init\
-dos\
+docs\
 scripts\
 .gitattributes
 .gitignore
