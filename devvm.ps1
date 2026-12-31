@@ -124,7 +124,6 @@ function Get-SshPublicKey {
     if ($key -notmatch '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+|sk-\S+) [A-Za-z0-9+/=]+') {
         throw "'$SshPublicKeyPath' does not look like an SSH public key."
     }
-    if ($key.Contains('"')) { throw "The SSH key comment must not contain double quotes." }
     return $key
 }
 
@@ -282,7 +281,7 @@ function New-CloudInitSeedDisk {
         HOSTNAME       = $Name.ToLower()
         USERNAME       = $UserName
         TIMEZONE       = $TimeZone
-        SSH_PUBLIC_KEY = $PublicKey
+        SSH_PUBLIC_KEY = $PublicKey.Replace("'", "''")   # escaped for a single-quoted YAML string
         SETUP_SH_B64   = $setupB64
         INSTANCE_ID    = $instanceId
     }

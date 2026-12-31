@@ -17,7 +17,7 @@ users:
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     lock_passwd: true            # no password login at all; SSH keys only
     ssh_authorized_keys:
-      - "__SSH_PUBLIC_KEY__"
+      - '__SSH_PUBLIC_KEY__'
 
 ssh_pwauth: false
 disable_root: true
