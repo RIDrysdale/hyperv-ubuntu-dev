@@ -1,0 +1,10 @@
+# Local tools (qemu-img) are downloaded per machine, not committed
+tools/
+
+# Never commit disk images or keys
+*.vhdx
+*.vhd
+*.img
+*.iso
+id_*
+*.pem

@@ -1,0 +1,7 @@
+# Linux files must keep LF line endings even when edited on Windows
+*.sh    text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+
+# PowerShell is happiest with CRLF on Windows
+*.ps1   text eol=crlf
