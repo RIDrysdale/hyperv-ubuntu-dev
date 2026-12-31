@@ -254,11 +254,15 @@ function Get-UbuntuBaseVhdx {
     if (-not (Test-Path $basePath)) {
         Write-Step 'Converting the image to Hyper-V format (VHDX)'
         $qemu = Find-QemuImg
-        $result = Invoke-Native $qemu @('convert', '-p', '-f', 'qcow2', '-O', 'vhdx', '-o', 'subformat=dynamic', $imgPath, $basePath)
-        if ($result.ExitCode -ne 0 -or -not (Test-Path $basePath)) {
-            if (Test-Path $basePath) { Remove-Item $basePath -Force }
+        # Convert under a temporary name, so an interrupted run is never mistaken for a finished image.
+        $partialVhdx = "$basePath.partial"
+        if (Test-Path -LiteralPath $partialVhdx) { Remove-Item -LiteralPath $partialVhdx -Force }
+        $result = Invoke-Native $qemu @('convert', '-p', '-f', 'qcow2', '-O', 'vhdx', '-o', 'subformat=dynamic', $imgPath, $partialVhdx)
+        if ($result.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $partialVhdx)) {
+            if (Test-Path -LiteralPath $partialVhdx) { Remove-Item -LiteralPath $partialVhdx -Force }
             throw "qemu-img failed (exit $($result.ExitCode)):`n$($result.Output)"
         }
+        Move-Item -LiteralPath $partialVhdx -Destination $basePath -Force
         # Remove base disks from older image versions.
         Get-ChildItem -Path $CacheDir -Filter "ubuntu-$UbuntuVersion-*.vhdx" |
             Where-Object { $_.FullName -ne $basePath } |
