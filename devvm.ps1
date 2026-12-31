@@ -82,6 +82,8 @@ $Codenames  = @{ '24.04' = 'noble'; '26.04' = 'resolute' }
 $Utf8NoBom  = New-Object System.Text.UTF8Encoding($false)
 
 if (-not $VmRoot) { $VmRoot = (Get-VMHost).VirtualMachinePath }
+# Resolve against PowerShell's current location: .NET calls and Hyper-V disk paths need a full path.
+$VmRoot     = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VmRoot)
 $VmDir      = Join-Path $VmRoot $Name
 $DiskDir    = Join-Path $VmDir 'Disks'
 $MarkerFile = Join-Path $VmDir '.devvm'                 # proves this folder was created by this script
@@ -438,24 +440,40 @@ function Invoke-Up {
 }
 
 function Invoke-Down {
-    $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
-    if (-not $vm -and -not (Test-Path $VmDir)) {
+    # Destructive action: match the name literally, then act only on the object found.
+    $found = @(Get-VM | Where-Object { $_.Name -eq $Name })
+    if ($found.Count -gt 1) {
+        throw "More than one VM is named '$Name'. Remove the right one in Hyper-V Manager."
+    }
+    $vm = if ($found.Count -eq 1) { $found[0] } else { $null }
+
+    if (-not $vm -and -not (Test-Path -LiteralPath $VmDir)) {
         Write-Host "No VM or folder named '$Name'. Nothing to remove."
         return
     }
-    if ((Test-Path $VmDir) -and -not (Test-Path $MarkerFile)) {
+    if ((Test-Path -LiteralPath $VmDir) -and -not (Test-Path -LiteralPath $MarkerFile)) {
         throw "Refusing to delete '$VmDir': it was not created by this script (no .devvm marker). Remove it by hand if you are sure."
+    }
+    if ($vm) {
+        # A matching name is not enough: the VM must have a disk inside the marked folder.
+        $prefix = $VmDir.TrimEnd('\') + '\'    # so devbox doesn't match devbox2
+        $ownDisks = @(Get-VMHardDiskDrive -VM $vm | Where-Object {
+            $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if (-not (Test-Path -LiteralPath $MarkerFile) -or $ownDisks.Count -eq 0) {
+            throw "Refusing to remove VM '$Name': it doesn't look like one this script created in '$VmDir'. Check -Name and -VmRoot, or remove it in Hyper-V Manager."
+        }
     }
 
     Confirm-Destroy
 
     if ($vm) {
         Write-Step "Removing VM '$Name'"
-        if ($vm.State -ne 'Off') { Stop-VM -Name $Name -TurnOff -Force }
-        Remove-VM -Name $Name -Force
+        if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
+        Remove-VM -VM $vm -Force
     }
 
-    if (Test-Path $VmDir) {
+    if (Test-Path -LiteralPath $VmDir) {
         Write-Step "Deleting $VmDir"
         for ($i = 1; $i -le 5; $i++) {
             try { Remove-Item -LiteralPath $VmDir -Recurse -Force; break }
