@@ -384,6 +384,15 @@ function Show-ConnectionInfo([string]$Address) {
     Write-Host "Then connect with:  ssh $Name"
 }
 
+function Test-BuildPrerequisites {
+    # Run before rebuild deletes anything, so a bad setting leaves the old VM in place.
+    if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
+        throw "Hyper-V switch '$SwitchName' not found. Available: $((Get-VMSwitch).Name -join ', ')"
+    }
+    $null = Get-SshPublicKey
+    $null = Get-UbuntuBaseVhdx    # downloads and converts into the cache if needed
+}
+
 function Invoke-Up {
     if (Get-VM -Name $Name -ErrorAction SilentlyContinue) {
         throw "VM '$Name' already exists. Use '.\devvm.ps1 rebuild' or '.\devvm.ps1 down' first."
@@ -515,6 +524,6 @@ function Invoke-Status {
 switch ($Action) {
     'Up'      { Invoke-Up }
     'Down'    { Invoke-Down }
-    'Rebuild' { Invoke-Down; Invoke-Up }
+    'Rebuild' { Test-BuildPrerequisites; Invoke-Down; Invoke-Up }
     'Status'  { Invoke-Status }
 }
