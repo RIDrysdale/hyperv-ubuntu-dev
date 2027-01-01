@@ -339,6 +339,8 @@ function Wait-ForCloudInit {
 
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
     $lastNote = ''
+    $lastError = ''
+    $denied = 0    # consecutive "Permission denied" replies
     while ((Get-Date) -lt $deadline) {
         $address = Get-VmAddress
         if (-not $address) {
@@ -355,13 +357,21 @@ function Wait-ForCloudInit {
                 1 {
                     throw "cloud-init reported an error. SSH in and check: sudo cat /var/log/cloud-init-output.log`n$($result.Output)"
                 }
-                default { $note = "VM is at $address; waiting for SSH (normal during boot and the reboot)..." }
+                default {
+                    $lastError = $result.Output.Trim()
+                    if ($lastError -match 'Permission denied') { $denied++ } else { $denied = 0 }
+                    # A few refusals can happen while the VM boots; a long run of them will not fix itself.
+                    if ($denied -ge 12) {
+                        throw "SSH login to $UserName@$address keeps being refused: $lastError`nCheck that '$SshPublicKeyPath' matches your private key. If the key has a passphrase, load it first with ssh-add. Then run '.\devvm.ps1 rebuild'."
+                    }
+                    $note = "VM is at $address; waiting for SSH (normal during boot and the reboot)... $lastError"
+                }
             }
         }
         if ($note -ne $lastNote) { Write-Host $note; $lastNote = $note }
         Start-Sleep -Seconds 10
     }
-    throw "Timed out after $TimeoutMinutes minutes. Open the VM in Hyper-V Manager, or run '.\devvm.ps1 status'."
+    throw "Timed out after $TimeoutMinutes minutes. Open the VM in Hyper-V Manager, or run '.\devvm.ps1 status'. Last SSH error: $lastError"
 }
 
 function Show-ConnectionInfo([string]$Address) {
