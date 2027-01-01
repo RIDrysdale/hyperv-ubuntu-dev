@@ -2,6 +2,7 @@
 # Per-user developer tooling for the dev VM.
 #
 # cloud-init runs this once, as your user, on first boot.
+# It exits non-zero if a tool fails to install, which makes cloud-init report an error.
 # It is safe to re-run at any time to repair or update tools:
 #     bash /opt/devvm/setup.sh
 #
@@ -19,6 +20,9 @@ export PATH="$HOME/.local/bin:$PATH"
 
 log()  { printf '\n==> %s\n' "$*"; }
 warn() { printf '\nWARNING: %s\n' "$*" >&2; }
+
+# Tools that failed to install. The others are still attempted.
+failed=()
 
 install_uv() {
   if command -v uv >/dev/null 2>&1; then
@@ -62,15 +66,20 @@ mkdir -p "$HOME/projects" "$HOME/.local/bin"
 configure_git || warn "git defaults were not set"
 
 if [[ "$INSTALL_UV" == "1" ]]; then
-  install_uv || warn "uv or ruff did not install. Re-run this script later."
+  install_uv || failed+=("uv/ruff")
 fi
 
 if [[ "$INSTALL_CLAUDE_CODE" == "1" ]]; then
-  install_claude_code || warn "Claude Code did not install. Re-run this script later."
+  install_claude_code || failed+=("Claude Code")
 fi
 
 if [[ "$INSTALL_CODEX" == "1" ]]; then
-  install_codex || warn "Codex did not install. Re-run this script later."
+  install_codex || failed+=("Codex")
+fi
+
+if (( ${#failed[@]} > 0 )); then
+  warn "These did not install: ${failed[*]}. Re-run this script: bash /opt/devvm/setup.sh"
+  exit 1
 fi
 
 log "Done. Your workspace is ~/projects"
