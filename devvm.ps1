@@ -15,6 +15,9 @@
 
     Everything the VM needs is described by the files in this folder, so the
     VM itself is disposable: keep your code in Git, not only inside the VM.
+    New to this? docs\walkthrough.md is a step-by-step guide with a glossary.
+    To learn how the code works, open this file in an editor and start at
+    "HOW TO READ THIS SCRIPT", just below the list of options.
 
 .EXAMPLE
     .\devvm.ps1 up
@@ -27,6 +30,7 @@
 #>
 [CmdletBinding()]
 param(
+    # What to do: up, down, rebuild or status. Running the script with no action shows the status.
     [Parameter(Position = 0)]
     [ValidateSet('Up', 'Down', 'Rebuild', 'Status')]
     [string]$Action = 'Status',
@@ -35,24 +39,31 @@ param(
     [ValidatePattern('^[A-Za-z][A-Za-z0-9-]{0,14}$')]
     [string]$Name = 'devbox',
 
+    # Ubuntu release to install. Both are long-term support (LTS) versions.
     [ValidateSet('24.04', '26.04')]
     [string]$UbuntuVersion = '24.04',
 
+    # Number of virtual processors the VM gets.
     [ValidateRange(1, 64)]
     [int]$CpuCount = 2,
 
+    # Memory for the VM, in GB. It is reserved while the VM runs, so leave enough for Windows.
     [ValidateRange(2, 256)]
     [int]$MemoryGB = 4,
 
+    # Largest size the VM's disk can grow to, in GB. The file starts small and grows as it fills.
     [ValidateRange(20, 2048)]
     [int]$DiskGB = 40,
 
+    # Hyper-V virtual switch (network) to connect to. 'Default Switch' comes with Windows 10/11.
     [string]$SwitchName = 'Default Switch',
 
     # Linux user name created inside the VM.
     [ValidatePattern('^[a-z_][a-z0-9_-]{0,31}$')]
     [string]$UserName = 'dev',
 
+    # Your SSH public key file (ends in .pub). It is copied into the VM so you can log in
+    # without a password. The matching private key never leaves your PC.
     [string]$SshPublicKeyPath = (Join-Path $HOME '.ssh\id_ed25519.pub'),
 
     # IANA time zone for the VM, e.g. America/New_York, Europe/London, Etc/UTC.
@@ -64,6 +75,7 @@ param(
     # Path to qemu-img.exe if it is not in .\tools\ or on PATH.
     [string]$QemuImgPath,
 
+    # How long to wait for the VM's first-boot setup before giving up. Raise it on a slow connection.
     [ValidateRange(5, 120)]
     [int]$TimeoutMinutes = 20,
 
@@ -71,16 +83,57 @@ param(
     [switch]$Force
 )
 
+# ---------------------------------------------------------------------------
+# HOW TO READ THIS SCRIPT
+#
+# PowerShell reads a file from top to bottom, but a function only runs when
+# something calls it. So start at the BOTTOM: the "switch" block looks at the
+# action you typed and calls the matching function.
+#
+#   up       -> Invoke-Up       builds the VM (the best function to read first)
+#   down     -> Invoke-Down     safety checks, then deletes the VM
+#   rebuild  -> Test-BuildPrerequisites, then Invoke-Down, then Invoke-Up
+#   status   -> Invoke-Status   shows information and changes nothing
+#
+# The file is laid out in this order:
+#   1. Options        the param(...) block above
+#   2. Settings       error handling, and the folders and files used
+#   3. Helpers        small functions the others share
+#   4. Image handling downloads Ubuntu and prepares the VM's disks
+#   5. Actions        the functions listed above
+#
+# Words used below:
+#   VHDX          Hyper-V's virtual disk file format.
+#   Cloud image   A ready-made Ubuntu disk, so there is no installer to click through.
+#   cloud-init    Software inside Ubuntu that configures the VM on its first boot.
+#   Seed disk     A tiny extra disk that hands cloud-init its instructions.
+#   Generation 2  Hyper-V's modern VM type, which starts up using UEFI.
+#   Checkpoint    A saved state of the VM that you can roll back to.
+#
+# PowerShell symbols you will see often:
+#   $name         A variable.
+#   A | B         Pipeline: sends the output of A into B.
+#   $_            The current item in a pipeline, or the error inside a catch block.
+#   | Out-Null    Discards output we don't need.
+#   throw "..."   Stops with an error message.
+# ---------------------------------------------------------------------------
+
+# Stop on mistakes instead of carrying on: strict mode rejects things like misspelled
+# variable names, and 'Stop' makes errors end the script unless the code handles them.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is far faster without the progress bar
 # Older Windows PowerShell builds may not offer TLS 1.2 by default.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+# $PSScriptRoot is the folder this script is in, so it can find its other files from anywhere.
 $RepoRoot   = $PSScriptRoot
+# Ubuntu's download site uses release codenames. @{ } is a hashtable: a lookup list of name = value.
 $Codenames  = @{ '24.04' = 'noble'; '26.04' = 'resolute' }
+# Text encoding without the invisible marker (BOM) Windows may add, which Linux tools can trip over.
 $Utf8NoBom  = New-Object System.Text.UTF8Encoding($false)
 
+# Work out where everything lives. Join-Path combines folder and file names safely.
 if (-not $VmRoot) { $VmRoot = (Get-VMHost).VirtualMachinePath }
 # Resolve against PowerShell's current location: .NET calls and Hyper-V disk paths need a full path.
 $VmRoot     = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VmRoot)
@@ -95,6 +148,7 @@ $SeedDisk   = Join-Path $DiskDir "$Name-cidata.vhdx"
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Prints a blue heading so you can follow the build's progress.
 function Write-Step([string]$Message) {
     Write-Host ''
     Write-Host "==> $Message" -ForegroundColor Cyan
@@ -103,10 +157,14 @@ function Write-Step([string]$Message) {
 function Invoke-Native {
     # Runs an external program and captures output and exit code without
     # Windows PowerShell 5.1 turning stderr text into terminating errors.
+    # Returns an object with two properties: ExitCode (0 normally means success) and Output.
     param([string]$FilePath, [string[]]$Arguments)
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
+        # &  runs the program whose path is in the variable.
+        # @Arguments  passes each item in the list as a separate argument.
+        # 2>&1  captures error messages together with normal output.
         $output = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" }
         $code = $LASTEXITCODE
     }
@@ -116,23 +174,28 @@ function Invoke-Native {
     [pscustomobject]@{ ExitCode = $code; Output = ($output -join "`n") }
 }
 
+# Reads your SSH public key and checks it, so a wrong file is caught before the VM is built.
 function Get-SshPublicKey {
     if (-not (Test-Path $SshPublicKeyPath)) {
         throw "SSH public key not found at '$SshPublicKeyPath'. Create one with:  ssh-keygen -t ed25519"
     }
     $key = (Get-Content -Path $SshPublicKeyPath | Where-Object { $_.Trim() } | Select-Object -First 1).Trim()
+    # The pattern means: a known key type, a space, then the key's encoded text.
     if ($key -notmatch '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+|sk-\S+) [A-Za-z0-9+/=]+') {
         throw "'$SshPublicKeyPath' does not look like an SSH public key."
     }
     return $key
 }
 
+# Finds the private key beside the public one (same name without .pub). Returns nothing if absent.
 function Get-SshPrivateKeyPath {
     $private = $SshPublicKeyPath -replace '\.pub$', ''
     if ($private -ne $SshPublicKeyPath -and (Test-Path $private)) { return $private }
     return $null
 }
 
+# Finds qemu-img.exe, the tool that converts Ubuntu's disk image to Hyper-V's format.
+# Looks at -QemuImgPath first, then the tools folder, then programs on PATH.
 function Find-QemuImg {
     $candidates = @()
     if ($QemuImgPath) { $candidates += $QemuImgPath }
@@ -146,6 +209,9 @@ function Find-QemuImg {
     throw "qemu-img.exe not found. Put it in '$RepoRoot\tools\qemu-img\' (see README, 'Get qemu-img') or pass -QemuImgPath."
 }
 
+# Reads a template file and replaces placeholders such as __HOSTNAME__ with real values.
+# Returns the finished text and does not change the template file. Stops if a placeholder
+# is left over, and uses Linux line endings because the result is read inside Ubuntu.
 function Expand-Template {
     param([string]$Path, [hashtable]$Values)
     $text = [IO.File]::ReadAllText($Path)
@@ -158,6 +224,7 @@ function Expand-Template {
     return ($text -replace "`r`n", "`n")
 }
 
+# Asks Hyper-V for the VM's IPv4 address (like 172.20.1.5). Returns nothing if not known yet.
 function Get-VmIPv4 {
     $adapter = Get-VMNetworkAdapter -VMName $Name -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $adapter -or -not $adapter.IPAddresses) { return $null }
@@ -185,6 +252,7 @@ function Remove-KnownHost {
     }
 }
 
+# Makes you type the VM's name before anything is deleted. -Force skips the question.
 function Confirm-Destroy {
     if ($Force) { return }
     Write-Host ''
@@ -199,6 +267,11 @@ function Confirm-Destroy {
 # Image handling
 # ---------------------------------------------------------------------------
 
+# Gets a clean Ubuntu disk, ready for Hyper-V, and returns the path to it.
+#   1. Get Ubuntu's list of checksums. A checksum is a fingerprint of a file's contents.
+#   2. Reuse the saved image if its checksum is still current; otherwise download it.
+#   3. Check the download's checksum, which detects a damaged or incomplete file.
+#   4. Convert the image to VHDX, unless that was already done for this version.
 function Get-UbuntuBaseVhdx {
     $codename = $Codenames[$UbuntuVersion]
     $fileName = "ubuntu-$UbuntuVersion-server-cloudimg-amd64.img"
@@ -212,6 +285,7 @@ function Get-UbuntuBaseVhdx {
     $expected = $null
     try {
         Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS" -OutFile $sumsPath -UseBasicParsing
+        # Each line is a 64-character checksum followed by a file name. Find the line for our file.
         $pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($fileName) + '\s*$'
         foreach ($line in Get-Content $sumsPath) {
             if ($line -match $pattern) { $expected = $Matches[1].ToLower(); break }
@@ -236,6 +310,7 @@ function Get-UbuntuBaseVhdx {
     }
     else {
         Write-Host "Downloading $fileName (about 600 MB; this takes a few minutes)..."
+        # Download under a temporary name; it only gets the real name after passing the check.
         $partial = "$imgPath.partial"
         Invoke-WebRequest -Uri "$baseUrl/$fileName" -OutFile $partial -UseBasicParsing
         $actual = (Get-FileHash -Path $partial -Algorithm SHA256).Hash.ToLower()
@@ -270,9 +345,15 @@ function Get-UbuntuBaseVhdx {
     return $basePath
 }
 
+# Creates the seed disk, which holds two files that cloud-init reads on first boot:
+#   user-data  the user account, SSH key, packages and setup commands
+#   meta-data  the VM's identity (instance ID and hostname)
+# To change what gets installed, edit cloud-init\user-data.yaml or scripts\setup.sh, not this.
 function New-CloudInitSeedDisk {
     param([string]$PublicKey)
 
+    # Base64 turns setup.sh into one line of plain characters, so its quotes and line breaks
+    # can't break the YAML file it is placed in. cloud-init decodes it. This is not encryption.
     $setupText  = ([IO.File]::ReadAllText((Join-Path $RepoRoot 'scripts\setup.sh'))) -replace "`r`n", "`n"
     $setupB64   = [Convert]::ToBase64String($Utf8NoBom.GetBytes($setupText))
     $instanceId = "$Name-" + (Get-Date -Format 'yyyyMMddHHmmss')
@@ -299,6 +380,7 @@ function New-CloudInitSeedDisk {
         $part | Format-Volume -FileSystem FAT -NewFileSystemLabel 'CIDATA' -Confirm:$false | Out-Null
         $part | Add-PartitionAccessPath -AssignDriveLetter
 
+        # Windows can take a moment to assign a drive letter, so check for up to 15 seconds.
         $letter = $null
         for ($i = 0; $i -lt 15 -and -not $letter; $i++) {
             $candidate = "$((Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber).DriveLetter)"
@@ -309,6 +391,7 @@ function New-CloudInitSeedDisk {
         [IO.File]::WriteAllText("${letter}:\user-data", $userData, $Utf8NoBom)
         [IO.File]::WriteAllText("${letter}:\meta-data", $metaData, $Utf8NoBom)
     }
+    # 'finally' runs even if something above failed, so the disk is never left attached to Windows.
     finally {
         Dismount-VHD -Path $SeedDisk -ErrorAction SilentlyContinue
     }
@@ -318,6 +401,9 @@ function New-CloudInitSeedDisk {
 # Actions
 # ---------------------------------------------------------------------------
 
+# Waits until Ubuntu has finished setting itself up, then returns the VM's address.
+# Every 10 seconds it tries to connect with SSH and ask cloud-init whether it is done.
+# Failed attempts are normal at first, because the VM is still starting.
 function Wait-ForCloudInit {
     if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
         Write-Warning 'ssh.exe not found, so the script cannot tell when setup finishes. Give it about 10 minutes.'
@@ -327,6 +413,7 @@ function Wait-ForCloudInit {
 
     # First connection to a brand-new VM: accept its host key and store it
     # under the alias "$Name", the same alias the SSH config in the README uses.
+    # BatchMode stops ssh from asking questions, which would leave the script stuck waiting.
     $sshArgs = @(
         '-o', 'BatchMode=yes',
         '-o', 'ConnectTimeout=5',
@@ -348,6 +435,9 @@ function Wait-ForCloudInit {
         }
         else {
             $result = Invoke-Native ssh ($sshArgs + @("$UserName@$address", 'cloud-init status --wait'))
+            # ssh passes back the exit code of the command it ran inside the VM:
+            #   0 = setup succeeded, 2 = finished with warnings, 1 = setup failed.
+            # Anything else usually means ssh itself could not connect yet (255).
             switch ($result.ExitCode) {
                 0 { Write-Host 'Setup finished.' -ForegroundColor Green; return $address }
                 2 {
@@ -374,6 +464,7 @@ function Wait-ForCloudInit {
     throw "Timed out after $TimeoutMinutes minutes. Open the VM in Hyper-V Manager, or run '.\devvm.ps1 status'. Last SSH error: $lastError"
 }
 
+# Prints how to connect, including the text to paste into your SSH config file.
 function Show-ConnectionInfo([string]$Address) {
     Write-Host ''
     if ($Address) {
@@ -397,6 +488,7 @@ function Show-ConnectionInfo([string]$Address) {
     Write-Host "Then connect with:  ssh $Name"
 }
 
+# Checks that a new VM can be built: the network switch, your SSH key and the Ubuntu image.
 function Test-BuildPrerequisites {
     # Run before rebuild deletes anything, so a bad setting leaves the old VM in place.
     if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
@@ -406,7 +498,16 @@ function Test-BuildPrerequisites {
     $null = Get-UbuntuBaseVhdx    # downloads and converts into the cache if needed
 }
 
+# Builds the VM from start to finish. This is the main part of the script.
+#   1. Stop if the VM or its folder already exists, or the network switch is missing.
+#   2. Read your SSH key and get the Ubuntu base disk.
+#   3. Make this VM's own copy of that disk and enlarge it.
+#   4. Create the seed disk with the first-boot instructions.
+#   5. Create the VM, set its options and attach both disks.
+#   6. Start it and wait for Ubuntu to finish setting itself up.
+#   7. Take the 'fresh-build' checkpoint and show how to connect.
 function Invoke-Up {
+    # Step 1: check that nothing is in the way.
     if (Get-VM -Name $Name -ErrorAction SilentlyContinue) {
         throw "VM '$Name' already exists. Use '.\devvm.ps1 rebuild' or '.\devvm.ps1 down' first."
     }
@@ -417,17 +518,21 @@ function Invoke-Up {
         throw "Hyper-V switch '$SwitchName' not found. Available: $((Get-VMSwitch).Name -join ', ')"
     }
 
+    # Step 2: SSH key and Ubuntu base disk.
     $publicKey = Get-SshPublicKey
     $baseVhdx  = Get-UbuntuBaseVhdx
 
+    # Step 3: this VM's own disk. The marker file lets 'down' know the folder is safe to delete.
     Write-Step "Creating the OS disk ($DiskGB GB)"
     New-Item -ItemType Directory -Force -Path $DiskDir | Out-Null
     [IO.File]::WriteAllText($MarkerFile, "Created by devvm.ps1 on $(Get-Date -Format s)`n", $Utf8NoBom)
     Convert-VHD -Path $baseVhdx -DestinationPath $OsDisk -VHDType Dynamic
     Resize-VHD -Path $OsDisk -SizeBytes ([int64]$DiskGB * 1GB)
 
+    # Step 4: first-boot instructions.
     New-CloudInitSeedDisk -PublicKey $publicKey
 
+    # Step 5: the VM itself. A backtick (`) at the end of a line continues the command on the next.
     Write-Step "Creating VM '$Name' ($CpuCount CPU, $MemoryGB GB RAM, switch '$SwitchName')"
     New-VM -Name $Name -Generation 2 -MemoryStartupBytes ([int64]$MemoryGB * 1GB) `
         -VHDPath $OsDisk -SwitchName $SwitchName -Path $VmRoot | Out-Null
@@ -442,10 +547,12 @@ function Invoke-Up {
 
     Remove-KnownHost
 
+    # Step 6: first boot.
     Write-Step 'Starting the VM'
     Start-VM -Name $Name
     $address = Wait-ForCloudInit
 
+    # Step 7: checkpoint and connection details. A failed checkpoint is only a warning; the VM still works.
     Write-Step "Taking checkpoint 'fresh-build'"
     try {
         Checkpoint-VM -Name $Name -SnapshotName 'fresh-build'
@@ -461,6 +568,9 @@ function Invoke-Up {
     Show-ConnectionInfo $address
 }
 
+# Permanently deletes the VM and its folder. The safety checks come first: it refuses to
+# touch a VM or folder that does not look like one this script made, then asks you to confirm.
+# The downloaded Ubuntu image is kept, so the next build is faster.
 function Invoke-Down {
     # Destructive action: match the name literally, then act only on the object found.
     $found = @(Get-VM | Where-Object { $_.Name -eq $Name })
@@ -510,6 +620,7 @@ function Invoke-Down {
     Write-Host "VM '$Name' removed. The cached Ubuntu image in '$CacheDir' was kept for fast rebuilds."
 }
 
+# Shows the VM's state, size, checkpoints and how to connect. Changes nothing.
 function Invoke-Status {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
     if (-not $vm) {
@@ -534,6 +645,10 @@ function Invoke-Status {
     }
 }
 
+# ---------------------------------------------------------------------------
+# START HERE: everything above only defines settings and functions.
+# This runs the function for the action you typed (upper or lower case both work).
+# ---------------------------------------------------------------------------
 switch ($Action) {
     'Up'      { Invoke-Up }
     'Down'    { Invoke-Down }
